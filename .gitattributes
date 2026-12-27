@@ -1,0 +1,4 @@
+# The scripts run in Linux, so they need LF line endings even when cloned on Windows.
+* text=auto eol=lf
+*.png binary
+*.car binary

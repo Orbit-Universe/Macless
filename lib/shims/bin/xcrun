@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# xcrun stand-in for Linux. Resolves tools from the open-source Swift/LLVM toolchain and SDK
+# paths from the Darwin SDK that `xtool sdk install` extracted from Xcode.xip.
+#   xcrun [--sdk <name>] [--show-sdk-path|--show-sdk-version|--show-sdk-platform-path|--find <tool>] [<tool> args...]
+set -euo pipefail
+
+: "${RNIOS_DEVELOPER_DIR:=}"
+if [[ -z "$RNIOS_DEVELOPER_DIR" ]]; then
+  RNIOS_DEVELOPER_DIR="$("$(dirname "$(readlink -f "$0")")/../../find-sdk.sh" 2>/dev/null || true)"
+fi
+
+sdk="iphoneos"; mode=""; find_tool=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sdk|-sdk) sdk="$2"; shift 2 ;;
+    --show-sdk-path) mode=path; shift ;;
+    --show-sdk-version) mode=version; shift ;;
+    --show-sdk-platform-path) mode=platform; shift ;;
+    --show-sdk-build-version) mode=build; shift ;;
+    --find|-f) find_tool="$2"; shift 2 ;;
+    --toolchain|-toolchain) shift 2 ;;
+    -v|--verbose|-l|--log|-n|--no-cache|-k|--kill-cache) shift ;;
+    *) break ;;
+  esac
+done
+
+sdk_base="${sdk%%[0-9]*}"   # iphoneos26.4 -> iphoneos
+case "$sdk_base" in
+  iphoneos) plat=iPhoneOS; triple=arm64-apple-ios ;;
+  iphonesimulator) plat=iPhoneSimulator; triple=arm64-apple-ios-simulator ;;
+  appletvos) plat=AppleTVOS; triple=arm64-apple-tvos ;;
+  appletvsimulator) plat=AppleTVSimulator; triple=arm64-apple-tvos-simulator ;;
+  macosx) plat=MacOSX; triple=arm64-apple-macos ;;
+  *) echo "xcrun shim: unknown sdk $sdk" >&2; exit 1 ;;
+esac
+platdir="$RNIOS_DEVELOPER_DIR/Platforms/$plat.platform"
+sdkpath="$platdir/Developer/SDKs/$plat.sdk"
+
+case "$mode" in
+  path) [[ -d "$sdkpath" ]] || { echo "xcrun shim: SDK not found ($sdkpath); run setup.sh --sdk <Xcode.xip>" >&2; exit 1; }
+        echo "$sdkpath"; exit 0 ;;
+  platform) echo "$platdir"; exit 0 ;;
+  version) plutil_val=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["Version"])' "$sdkpath/SDKSettings.plist" 2>/dev/null || echo 26.4); echo "$plutil_val"; exit 0 ;;
+  build) python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("ProductBuildVersion",""))' "$sdkpath/../../../version.plist" 2>/dev/null || true; exit 0 ;;
+esac
+
+resolve() {
+  case "$1" in
+    clang|clang++|cc|c++|gcc|g++) command -v clang ;;
+    swift|swiftc|swift-frontend) command -v "$1" ;;
+    ld) command -v ld64.lld ;;
+    libtool) command -v llvm-libtool-darwin || command -v llvm-libtool-darwin-18 ;;
+    ar) command -v llvm-ar || command -v llvm-ar-18 ;;
+    lipo) command -v llvm-lipo || command -v llvm-lipo-18 ;;
+    strip) command -v llvm-strip || command -v llvm-strip-18 ;;
+    nm) command -v llvm-nm || command -v llvm-nm-18 ;;
+    otool) command -v llvm-otool || command -v llvm-otool-18 ;;
+    dsymutil) command -v dsymutil || command -v dsymutil-18 ;;
+    actool|ibtool|codesign) command -v "$1" ;;
+    *) command -v "$1" ;;
+  esac
+}
+
+[[ -n "$find_tool" ]] && { resolve "$find_tool"; exit $?; }
+[[ $# -gt 0 ]] || { echo "xcrun shim: no tool given" >&2; exit 1; }
+tool="$1"; shift
+exe="$(resolve "$tool")" || { echo "xcrun shim: tool '$tool' not available on Linux" >&2; exit 72; }
+
+ldpath=""
+xt_ld="${XDG_CONFIG_HOME:-$HOME/.config}/xtool/darwin.xtoolsdk/toolset/bin/ld64.lld"
+[[ -x "$xt_ld" ]] && ldpath="--ld-path=$xt_ld"
+case "$tool" in
+  clang|clang++|cc|c++|gcc|g++)
+    if [[ -d "$sdkpath" ]]; then exec "$exe" -target "$triple" -isysroot "$sdkpath" -fuse-ld=lld $ldpath "$@"
+    else
+      # No SDK yet: still able to produce freestanding Mach-O objects/stubs.
+      exec "$exe" -target "$triple" -nostdlib -fuse-ld=lld $ldpath -Wl,-undefined,dynamic_lookup "$@"
+    fi ;;
+  swiftc|swift)
+    exec "$exe" -target "$triple" -sdk "$sdkpath" "$@" ;;
+  *) exec "$exe" "$@" ;;
+esac

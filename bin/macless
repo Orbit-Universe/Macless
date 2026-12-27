@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# macless — build and sign Expo / React Native apps for iPhone and Apple TV without a Mac.
+#
+# usage:
+#   macless setup [--sdk <Xcode.xip>]       install the tools; with --sdk, also extract Apple's SDK from your Xcode download
+#   macless build <project> [options]       build and sign an .ipa on this machine
+#   macless build <project> --remote ...    compile on your build server, sign here (docs/REMOTE-BUILD.md)
+#   macless build <project> --android ...   build an Android APK or App Bundle on your build server
+#   macless serve [project]                 serve the install page and the project's dev server to your iPhone
+#   macless help [build|remote|android]     this text, or every option of one kind of build
+#
+# common build options:
+#   --link                  sign for your registered iPhones and put the app on the install page
+#   --dev --link            the same, as a development build
+#   --upload                send it to App Store Connect (TestFlight)
+#   --tv                    the Apple TV version of a phone and TV project
+#   --eas-profile <name>    use this eas.json profile's settings
+#   -o <file>               where to write the result
+#   --clean                 clear this project's build cache first
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+die() { printf '\033[1;31m[macless] error:\033[0m %s\n' "$*" >&2; exit 2; }
+# The comment at the top of a script is its help text; reading it here works without a configured build server.
+usage() { sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$ROOT/bin/$1"; }
+
+cmd="${1:-help}"; [[ $# == 0 ]] || shift
+case "$cmd" in
+  setup) exec "$ROOT/setup.sh" "$@" ;;
+  build)
+    how=local; args=()
+    for a in "$@"; do
+      case "$a" in
+        --remote) [[ $how == android ]] || how=remote ;;
+        --android) how=android ;;       # always on the server, so --remote adds nothing
+        *) args+=("$a") ;;
+      esac
+    done
+    [[ ${#args[@]} -gt 0 ]] || die "which project? macless build <project> [options]"
+    case "$how" in
+      local) exec "$ROOT/bin/build-ipa" "${args[@]}" ;;
+      remote) exec "$ROOT/bin/build-ipa-remote" "${args[@]}" ;;
+      android) exec "$ROOT/bin/build-apk-remote" "${args[@]}" ;;
+    esac ;;
+  serve) exec "$ROOT/bin/rnios-serve" "$@" ;;
+  help|-h|--help)
+    case "${1:-}" in
+      "") usage macless ;;
+      build) usage build-ipa ;;
+      remote) usage build-ipa-remote ;;
+      android) usage build-apk-remote ;;
+      *) die "no help for '$1' (try: build, remote, android)" ;;
+    esac ;;
+  *) die "unknown command '$cmd' (try: macless help)" ;;
+esac

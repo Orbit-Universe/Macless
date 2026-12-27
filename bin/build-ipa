@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# build-ipa — Expo / React Native project -> signed, App Store-ready .ipa, on Linux (WSL2).
+#
+# usage: build-ipa <project-dir> [options]
+#   -o, --output <file.ipa>     output path (default: <project>/build/<App>.ipa)
+#   --scheme <name>             Xcode scheme / app target (default: autodetected)
+#   --icon <png>                1024x1024 app icon (default: from app.json; placeholder if none)
+#   --configuration <cfg>       Release (default) | Debug
+#   --dev                       development build: Debug, loads JavaScript from `npx expo start` (needs expo-dev-client);
+#                               install it with `xtool install --usb`, which signs it
+#   --tv                        build the Apple TV version of a project that targets phone and TV (sets EXPO_TV=1). A project
+#                               whose config always targets TV is recognised without it (docs/TVOS.md)
+#   --link                      sign for your registered iPhones and publish to the install page (see macless serve)
+#   --eas-profile <name>        use this eas.json build profile's env and update channel (as EAS does); needed for
+#                               a build that should receive EAS Updates
+#   --no-prebuild               don't run `expo prebuild` even if ios/ is missing
+#   --clean-prebuild            regenerate ios/ with `expo prebuild --clean` in the staging copy, keeping no compiled files
+#   --adhoc                     ad-hoc signature (structure check only; not installable/uploadable)
+#   --dev-sign                  sign with xtool's development cert for on-device install (xtool auth)
+#   --upload                    upload the .ipa to App Store Connect with `asc` after building
+#   --keep-work                 with --no-cache: keep the temporary work directory
+#   --no-cache                  build in a fresh temporary directory (old behaviour, always cold)
+#   --clean                     wipe this project's build cache first (next build is cold)
+#   --unsigned                  stop before signing; write <project>/build/<App>-unsigned.tar (the .app plus what signing
+#                               needs) instead of an .ipa. For building on another machine (bin/build-ipa-remote)
+#   --sign-only <bundle.tar>    sign and package a bundle made by --unsigned, then upload or publish it as the other
+#                               options say; skips the build. Signing env and keys stay on this machine
+#
+# Cache: each project gets a persistent work dir under $RNIOS_CACHE (default ~/.cache/rnios), so
+# SwiftBuild compiles incrementally and prebuild / pod install are skipped when their inputs are unchanged.
+#
+# Signing env (App Store): IOS_P12_PATH, IOS_P12_PASSWORD[_FILE], IOS_PROFILE_PATH
+# Apps with extensions (widgets...) also need IOS_EXTENSION_PROFILE_PATHS: one profile per extension, separated by ":"
+# Link env: IOS_P12_PATH and its password as above, IOS_ADHOC_PROFILE_PATH
+# Upload env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_PATH, ASC_APP_ID (optional)
+set -euo pipefail
+trap 'echo "build-ipa: failed (exit $?) at line $LINENO: $BASH_COMMAND" >&2' ERR
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+IOSBUILD_HOME="${IOSBUILD_HOME:-$HOME/.iosbuild}"
+# shellcheck disable=SC1091
+source "$IOSBUILD_HOME/env.sh"
+
+log()  { printf '\033[1;32m[build-ipa]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[build-ipa] error:\033[0m %s\n' "$*" >&2; exit 1; }
+STAGE_NAMES=(); STAGE_SECS=(); _t0=$SECONDS; _tlast=$SECONDS; _tname=""
+_tick() { [[ -n "$_tname" ]] && { STAGE_NAMES+=("$_tname"); STAGE_SECS+=($((SECONDS - _tlast))); }; _tlast=$SECONDS; _tname="$1"; }
+step() { _tick "$*"; printf '\n\033[1;36m==> %s\033[0m\n' "$*" >&2; }
+timings() {
+  _tick ""; printf '\n\033[1;36m==> timings\033[0m\n' >&2
+  for i in "${!STAGE_NAMES[@]}"; do printf '  %5ss  %s\n' "${STAGE_SECS[$i]}" "${STAGE_NAMES[$i]}" >&2; done
+  printf '  %5ss  total\n' "$((SECONDS - _t0))" >&2
+}
+# stamp_ok <name> <inputs...>: true if the inputs' content hash matches the one saved for <name>.
+stamp_hash() { for f in "$@"; do if [[ -e "$f" ]]; then echo "$f"; cat "$f" 2>/dev/null; fi; done | sha256sum | cut -c1-16; }
+stamp_ok() { local n="$1"; shift; [[ -f "$WORK/.stamps/$n" && "$(cat "$WORK/.stamps/$n")" == "$(stamp_hash "$@")" ]]; }
+stamp_save() { local n="$1"; shift; mkdir -p "$WORK/.stamps"; stamp_hash "$@" > "$WORK/.stamps/$n"; }
+
+EASPROFILE=""; PROJECT=""; OUT=""; SCHEME=""; ICON=""; CONFIG=Release; PREBUILD=auto; ADHOC=0; DEVSIGN=0; DEV=0; LINK=0; UPLOAD=0; KEEP=0; NOCACHE=0; CLEAN=0; UNSIGNED=0; SIGNONLY=""; TV=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o|--output) OUT="$(realpath -m "$2")"; shift 2 ;;
+    --scheme) SCHEME="$2"; shift 2 ;;
+    --icon) ICON="$(readlink -f "$2")"; shift 2 ;;
+    --configuration) CONFIG="$2"; shift 2 ;;
+    --eas-profile) EASPROFILE="$2"; shift 2 ;;
+    --no-prebuild) PREBUILD=never; shift ;;
+    --clean-prebuild) PREBUILD=clean; shift ;;
+    --dev) DEV=1; CONFIG=Debug; shift ;;
+    --link) LINK=1; shift ;;
+    --tv) TV=1; export EXPO_TV=1; shift ;;
+    --adhoc) ADHOC=1; shift ;;
+    --dev-sign) DEVSIGN=1; shift ;;
+    --upload) UPLOAD=1; shift ;;
+    --keep-work) KEEP=1; shift ;;
+    --no-cache) NOCACHE=1; shift ;;
+    --clean) CLEAN=1; shift ;;
+    --unsigned) UNSIGNED=1; shift ;;
+    --sign-only) SIGNONLY="$(readlink -f "$2")"; shift 2 ;;
+    -h|--help) sed -n '2,/^set -/{/^set -/d;p}' "$0"; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) [[ -z "$PROJECT" ]] && PROJECT="$1" || die "extra argument $1"; shift ;;
+  esac
+done
+[[ -n "$PROJECT" ]] || die "usage: build-ipa <project-dir> [options]"
+PROJECT="$(cd "$PROJECT" && pwd)"
+[[ -f "$PROJECT/package.json" ]] || die "$PROJECT has no package.json"
+if [[ $UNSIGNED == 1 ]]; then
+  [[ $LINK == 0 && $UPLOAD == 0 && $DEVSIGN == 0 && $ADHOC == 0 && -z "$SIGNONLY" ]] \
+    || die "--unsigned only builds; pass the signing options (--link, --upload...) to --sign-only on the machine with the keys"
+fi
+if [[ $LINK == 1 ]]; then
+  [[ $UPLOAD == 0 ]] || die "--link builds can't go to App Store Connect; drop --link or --upload"
+  : "${IOS_ADHOC_PROFILE_PATH:?set IOS_ADHOC_PROFILE_PATH to an ad hoc .mobileprovision that lists your iPhone}"
+  # An Apple TV can't install from a web page, so a TV build is only signed: no Tailscale needed.
+  [[ $TV == 1 ]] || source "$ROOT/lib/tailscale-url.sh"
+  export IOS_SIGN_LINK=1 IOS_PROFILE_PATH="$IOS_ADHOC_PROFILE_PATH"
+fi
+if [[ $DEV == 1 ]]; then
+  [[ $UPLOAD == 0 ]] || die "--dev builds can't go to App Store Connect; drop --dev or --upload"
+  jq -e '(.dependencies + .devDependencies)["expo-dev-client"]' "$PROJECT/package.json" >/dev/null \
+    || die "--dev needs expo-dev-client: run 'npx expo install expo-dev-client' in $PROJECT"
+  [[ $DEVSIGN == 1 || $LINK == 1 ]] || ADHOC=1      # xtool install signs it with your development certificate
+  export RNIOS_DEV=1 SKIP_BUNDLING_METRO_IP=1
+fi
+
+bundle_platform() { python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")).get("DTPlatformName",""))' "$1/Info.plist"; }
+# finish: sign $APP, package it as $OUT, then upload or publish it. Used by a normal build and by --sign-only.
+finish() {
+if [[ "$(bundle_platform "$APP")" == appletvos ]]; then TV=1; elif [[ $TV == 1 ]]; then die "--tv: $(basename "$APP") is not an Apple TV app"; fi
+[[ $TV == 0 || $UPLOAD == 0 ]] || python3 -c 'import plistlib,sys;sys.exit("CFBundleIcons" not in plistlib.load(open(sys.argv[1],"rb")))' "$APP/Info.plist" \
+  || die "this Apple TV build has no app icon, which App Store Connect requires, so it wasn't uploaded (docs/TVOS.md)"
+# ---------------------------------------------------------------- sign
+step "sign"
+if [[ $ADHOC == 1 ]]; then IOS_SIGN_ADHOC=1 "$ROOT/lib/sign.sh" "$APP" "${ENT:--}"
+elif [[ $DEVSIGN == 1 ]]; then xtool dev sign "$APP" >&2 || die "xtool dev signing failed (run 'xtool auth' first)"
+else "$ROOT/lib/sign.sh" "$APP" "${ENT:--}" "$EXTMAP"; fi
+
+# ---------------------------------------------------------------- package
+step "package"
+APPNAME="$(basename "$APP" .app)"
+[[ -n "$OUT" ]] || OUT="$PROJECT/build/$APPNAME$([[ $TV == 0 ]] || echo -tv)$([[ $DEV == 0 ]] || echo -dev).ipa"
+mkdir -p "$(dirname "$OUT")"
+rm -rf "$WORK/ipa" && mkdir -p "$WORK/ipa/Payload"
+cp -a "$APP" "$WORK/ipa/Payload/"
+(cd "$WORK/ipa" && rm -f "$OUT" && zip -qry -X "$OUT" Payload)
+log "wrote $OUT ($(du -h "$OUT" | cut -f1))"
+[[ $NOCACHE == 1 || -n "$SIGNONLY" ]] || log "build cache: $WORK ($(du -sh "$WORK" 2>/dev/null | cut -f1))"
+
+# ---------------------------------------------------------------- upload
+if [[ $UPLOAD == 1 ]]; then
+  step "upload to App Store Connect"
+  "$ROOT/lib/upload.sh" "$OUT"
+fi
+if [[ $LINK == 1 && $TV == 1 ]]; then
+  log "signed for your registered Apple TVs; tvOS can't install from a web page, so nothing was published (docs/TVOS.md)"
+elif [[ $LINK == 1 ]]; then
+  step "publish install page"
+  URL="$(python3 "$ROOT/lib/install_page.py" publish "$OUT" "$APPS_DIR" "https://$TS_HOST:$APPS_HTTPS" \
+    $([[ $DEV == 0 ]] || echo "https://$TS_HOST:$METRO_HTTPS"))"   # only development builds use the dev server
+  log "open on your iPhone while macless serve is running: $URL"
+fi
+}
+
+# ---------------------------------------------------------------- --sign-only: a bundle built elsewhere with --unsigned
+if [[ -n "$SIGNONLY" ]]; then
+  [[ -f "$SIGNONLY" ]] || die "--sign-only: no such file $SIGNONLY"
+  [[ $UNSIGNED == 0 ]] || die "--sign-only and --unsigned don't go together"
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-ipa-sign.XXXXXX")"; trap 'rm -rf "$WORK"' EXIT
+  step "unpack $(basename "$SIGNONLY")"
+  tar -xf "$SIGNONLY" -C "$WORK"
+  APP="$(find "$WORK" -maxdepth 1 -name '*.app' -type d | head -1)"
+  [[ -d "$APP" ]] || die "$SIGNONLY holds no .app"
+  [[ "$(jq -r .dev "$WORK/rnios-bundle.json")" == "$DEV" ]] \
+    || die "$SIGNONLY is $([[ $DEV == 1 ]] && echo "not ")a development build: $([[ $DEV == 1 ]] && echo drop || echo add) --dev"
+  ENT="$WORK/app.entitlements"; [[ -f "$ENT" ]] || ENT=""
+  EXTMAP="$WORK/rnios-extensions.json"
+  finish
+  timings
+  echo "$OUT"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- SDK
+SDK_DEV="$("$ROOT/lib/find-sdk.sh")" || die "iOS SDK not installed: run setup.sh --sdk <Xcode.xip>"
+export RNIOS_DEVELOPER_DIR="$SDK_DEV"
+XCODE_INFO="$IOSBUILD_HOME/xcode-info.json"
+[[ -f "$XCODE_INFO" ]] || die "$XCODE_INFO missing: re-run setup.sh --sdk <Xcode.xip>"
+export RNIOS_XCODE_VERSION="$(jq -r .xcode_version "$XCODE_INFO")" RNIOS_XCODE_BUILD="$(jq -r .xcode_build "$XCODE_INFO")"
+use_sdk() {   # use_sdk <iphoneos|appletvos>
+  local dir; case "$1" in appletvos) dir=AppleTVOS ;; *) dir=iPhoneOS ;; esac
+  PLATFORM="$1"; SDK="$SDK_DEV/Platforms/$dir.platform/Developer/SDKs/$dir.sdk"
+  [[ -d "$SDK" ]] || die "$dir.sdk missing under $SDK_DEV"
+  export RNIOS_PLATFORM="$1" RNIOS_SDK_VERSION="$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["Version"])' "$SDK/SDKSettings.plist")"
+}
+use_sdk "$([[ $TV == 1 ]] && echo appletvos || echo iphoneos)"   # the Xcode project has the final say, below
+# The Swift compiler must match the one that shipped with this Xcode: RN/Expo sources choose APIs by
+# compiler version (`#if compiler(>=6.4) // Xcode 27`), which breaks against an older SDK.
+SDK_SWIFT="$(grep -ahom1 'swift-compiler-version: Apple Swift version [0-9]*\.[0-9]*' \
+  "$SDK/System/Library/Frameworks/Foundation.framework/Modules/Foundation.swiftmodule/"*.swiftinterface 2>/dev/null \
+  | head -1 | grep -o '[0-9]*\.[0-9]*$' || true)"
+OUR_SWIFT="$(swiftc --version 2>/dev/null | grep -o 'Swift version [0-9]*\.[0-9]*' | grep -o '[0-9]*\.[0-9]*$')"
+if [[ -n "$SDK_SWIFT" && "$SDK_SWIFT" != "$OUR_SWIFT" ]]; then
+  die "Swift $OUR_SWIFT is installed but this Xcode's SDK was built with Swift $SDK_SWIFT; run: SWIFT_VERSION=<$SDK_SWIFT.x> ./setup.sh"
+fi
+
+ACTOOL="$ROOT/tools/rnios-actool/.build/release/actool"
+# Rebuild when any of its sources (its own, the vendored AssetKit, Package.swift) is newer than the binary.
+[[ -x "$ACTOOL" && -z "$(find "$ROOT/tools/rnios-actool/Sources" "$ROOT/tools/rnios-actool/Vendor" "$ROOT/tools/rnios-actool/Package.swift" -newer "$ACTOOL" -print -quit)" ]] || { log "building rnios-actool"; (cd "$ROOT/tools/rnios-actool" && swift build -c release >/dev/null); }
+
+# ---------------------------------------------------------------- work dir (persistent cache per project)
+CACHE_ROOT="${RNIOS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rnios}"
+if [[ $NOCACHE == 1 ]]; then
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-ipa.XXXXXX")"
+  [[ $KEEP == 1 ]] || trap 'rm -rf "$WORK"' EXIT
+else
+  WORK="${RNIOS_WORK:-$CACHE_ROOT/projects/$(basename "$PROJECT")-$(printf %s "$PROJECT" | sha256sum | cut -c1-8)$([[ $TV == 0 ]] || echo -tv)$([[ $DEV == 0 ]] || echo -dev)}"
+  [[ $CLEAN == 1 ]] && { log "wiping build cache $WORK"; rm -rf "$WORK"; }
+  mkdir -p "$WORK"
+  exec 9>"$WORK/.lock"
+  flock -n 9 || die "another build of this project is running (lock: $WORK/.lock)"
+fi
+STAGE="$WORK/project"
+step "staging project in $STAGE"
+mkdir -p "$STAGE"
+# Generated or tool-owned paths are excluded so they survive between builds (rsync --delete leaves
+# excluded paths alone). An Expo project without ios/ gets ios/ from prebuild, so ios/ is kept too.
+EXCL=(--exclude /node_modules --exclude /ios/Pods --exclude /ios/build --exclude /ios/xtool --exclude /build
+      --exclude /.expo --exclude /.git --exclude /ios/Podfile.lock --exclude /ios/.xcode.env.local)
+if [[ -d "$PROJECT/ios" ]]; then
+  # A checked-in ios/ is re-synced only when it changed: pod install rewrites the staged .xcodeproj and
+  # creates the .xcworkspace, and a plain re-sync would silently undo that while pod install is skipped.
+  IOS_SRC=$(cd "$PROJECT/ios" && find . \( -path ./Pods -o -path ./build -o -path ./xtool -o -name '*.xcworkspace' \
+              -o -name .xcode.env.local -o -name Podfile.lock \) -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-16)
+  if [[ -d "$STAGE/ios" && -f "$WORK/.stamps/ios-src" && "$(cat "$WORK/.stamps/ios-src")" == "$IOS_SRC" ]]; then
+    EXCL+=(--exclude /ios)
+  else
+    rm -f "$WORK/.stamps/pods"        # fresh ios/ from the project: pod install must run again
+    mkdir -p "$WORK/.stamps"; echo "$IOS_SRC" > "$WORK/.stamps/ios-src"
+  fi
+else
+  EXCL+=(--exclude /ios)
+fi
+rsync -a --delete "${EXCL[@]}" "$PROJECT/" "$STAGE/"
+# (Expo caches ExpoModulesJSI.xcframework in there, so a change to its builder also refreshes it.)
+# node_modules: a hard-link copy of the project's install, refreshed only when the install changes.
+LOCKS=("$PROJECT/package-lock.json" "$PROJECT/yarn.lock" "$PROJECT/pnpm-lock.yaml" "$PROJECT/bun.lock"
+       "$PROJECT/node_modules/.package-lock.json" "$PROJECT/node_modules/.yarn-state.yml" "$PROJECT/node_modules/.modules.yaml")
+if [[ -d "$PROJECT/node_modules" ]]; then
+  if [[ ! -d "$STAGE/node_modules" ]] || ! stamp_ok node_modules "${LOCKS[@]}" "$ROOT/lib/patch_node_modules.sh" "$ROOT/lib/spm-ios-framework.py"; then
+    log "linking node_modules"
+    rm -rf "$STAGE/node_modules"
+    rm -f "$WORK/.stamps/pods"   # podspecs copy sources into node_modules (expo-sqlite), so pod install must run again
+    cp -al "$PROJECT/node_modules" "$STAGE/node_modules" 2>/dev/null || rsync -a "$PROJECT/node_modules/" "$STAGE/node_modules/"
+    bash "$ROOT/lib/patch_node_modules.sh" "$STAGE"
+    stamp_save node_modules "${LOCKS[@]}" "$ROOT/lib/patch_node_modules.sh" "$ROOT/lib/spm-ios-framework.py"
+  else
+    log "node_modules unchanged (cached)"
+  fi
+else
+  (cd "$STAGE" && if [[ -f package-lock.json ]]; then npm ci; else npm install; fi) >&2
+  bash "$ROOT/lib/patch_node_modules.sh" "$STAGE"
+fi
+cd "$STAGE"
+
+# An eas.json build profile: its env goes into .env.production.local (which beats the project's other .env files)
+# and its channel into Expo.plist after the build. Profiles can inherit with "extends".
+EAS_CHANNEL=""
+if [[ -n "$EASPROFILE" ]]; then
+  EAS_JSON="$(jq -ce --arg p "$EASPROFILE" 'def prof($n): (.build[$n] // error("no build profile \($n)")) as $b
+      | if $b.extends then (prof($b.extends) * $b) else $b end; prof($p)' eas.json)" \
+    || die "eas.json has no build profile '$EASPROFILE'"
+  EAS_CHANNEL="$(jq -r '.channel // empty' <<<"$EAS_JSON")"
+  [[ ! -f .env.production.local ]] || { cp .env.production.local .env.tmp; echo >> .env.tmp; mv .env.tmp .env.production.local; }
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> .env.production.local; export "$(jq -r '"\(.key)=\(.value)"' <<<"$(jq -c --arg k "${line%%=*}" '.env|to_entries[]|select(.key==$k)' <<<"$EAS_JSON")")"
+  done < <(jq -r '(.env // {}) | to_entries[] | "\(.key)=\(.value|@json)"' <<<"$EAS_JSON")
+  log "eas.json profile $EASPROFILE: channel ${EAS_CHANNEL:-none}, env $(jq -r '(.env // {}) | keys | join(" ")' <<<"$EAS_JSON")"
+fi
+
+IS_EXPO=0; [[ -d node_modules/expo ]] && IS_EXPO=1
+VERSIONS="$WORK/versions.json"; rm -f "$VERSIONS"
+if [[ $IS_EXPO == 1 && $PREBUILD != never ]] && [[ $PREBUILD == clean || ! -d "$PROJECT/ios" ]]; then
+  # ios/ is regenerated when something it is made from changed. Version and build number don't count:
+  # finalize_plist.py writes them into the built app, so a new build number costs no recompile.
+  PREBUILD_KEY="$(CI=1 EXPO_NO_TELEMETRY=1 npx expo config --json --type prebuild | python3 "$ROOT/lib/prebuild_key.py" "$STAGE" "$VERSIONS")" \
+    || die "could not read the Expo config (try: npx expo config --type prebuild)"
+  PREBUILD_KEY+="-$(stamp_hash "${LOCKS[@]}")"
+  IOS_KEEP="$WORK/ios-keep"
+  if [[ $PREBUILD == clean || ! -d ios || -d "$IOS_KEEP" || "$(cat "$WORK/.stamps/prebuild" 2>/dev/null)" != "$PREBUILD_KEY" ]]; then
+    step "expo prebuild"
+    # `expo prebuild --clean` deletes ios/, which also holds Pods and the compiled files, so move those out of
+    # the way. (An interrupted run leaves them in $IOS_KEEP, and the next one picks them up.)
+    rm -f "$WORK/.stamps/prebuild" "$WORK/.stamps/pods"
+    if [[ $PREBUILD == clean ]]; then rm -rf "$IOS_KEEP"
+    else
+      mkdir -p "$IOS_KEEP"
+      for d in Pods Podfile.lock xtool build; do
+        [[ ! -e "ios/$d" || -e "$IOS_KEEP/$d" ]] || mv "ios/$d" "$IOS_KEEP/$d"
+      done
+    fi
+    CI=1 EXPO_NO_TELEMETRY=1 npx expo prebuild -p ios --no-install $([[ -d ios ]] && echo --clean) >&2
+    if [[ -d "$IOS_KEEP" ]]; then
+      for d in Pods Podfile.lock xtool build; do
+        [[ ! -e "$IOS_KEEP/$d" ]] || { rm -rf "ios/$d"; mv "$IOS_KEEP/$d" "ios/$d"; }
+      done
+      rmdir "$IOS_KEEP"
+    fi
+    mkdir -p "$WORK/.stamps"; echo "$PREBUILD_KEY" > "$WORK/.stamps/prebuild"
+  else
+    log "ios/ unchanged (cached)"
+  fi
+fi
+[[ -d ios ]] || die "no ios/ directory (run expo prebuild or pass a bare RN project)"
+APP_PROJ="$(ls -d ios/*.xcodeproj | grep -v Pods | head -1)"
+WORKSPACE="${APP_PROJ%.xcodeproj}.xcworkspace"
+[[ -n "$SCHEME" ]] || SCHEME="$(basename "${APP_PROJ%.xcodeproj}")"
+
+# ---------------------------------------------------------------- iPhone or Apple TV
+use_sdk "$(ruby "$ROOT/lib/target-platform.rb" ios "$SCHEME")"
+if [[ $PLATFORM == appletvos ]]; then
+  TV=1
+  [[ "$(jq -r .name node_modules/react-native/package.json)" == react-native-tvos ]] \
+    || die "Apple TV builds need the TV fork of React Native; in package.json: \"react-native\": \"npm:react-native-tvos@<your React Native version>-0\" (docs/TVOS.md)"
+elif [[ $TV == 1 ]]; then
+  die "--tv: the Xcode project targets iPhone. Add the @react-native-tvos/config-tv plugin to the app config$([[ -d "$PROJECT/ios" ]] && echo ", and remove the checked-in ios/ so it can be generated for TV") (docs/TVOS.md)"
+fi
+log "scheme $SCHEME, SDK $PLATFORM$RNIOS_SDK_VERSION (Xcode $RNIOS_XCODE_VERSION $RNIOS_XCODE_BUILD)"
+
+# ---------------------------------------------------------------- pods
+step "pod install (Linux shims)"
+export PATH="$ROOT/lib/shims/bin:$PATH" RUBYOPT="-r$ROOT/lib/shims/pod_linux_shim.rb" LANG=C.UTF-8
+cat > ios/.xcode.env.local <<EOF
+export NODE_BINARY="$(command -v node)"
+export HERMES_CLI_PATH="$STAGE/$( [[ -d node_modules/hermes-compiler ]] && echo node_modules/hermes-compiler/hermesc/linux64-bin/hermesc || echo node_modules/react-native/sdks/hermesc/linux64-bin/hermesc)"
+EOF
+# pod install only when its inputs change: Podfile, its properties, the project's Podfile.lock, and the
+# JS install (podspecs live in node_modules). Pods/ and Podfile.lock persist in the work dir.
+POD_INPUTS=(ios/Podfile ios/Podfile.properties.json "$PROJECT/ios/Podfile.lock" "${LOCKS[@]}")
+if [[ -d ios/Pods && -f ios/Podfile.lock ]] && stamp_ok pods "${POD_INPUTS[@]}" && cmp -s ios/Podfile.lock ios/Pods/Manifest.lock; then
+  log "Pods unchanged (cached)"
+else
+  [[ -f "$PROJECT/ios/Podfile.lock" ]] && cp "$PROJECT/ios/Podfile.lock" ios/Podfile.lock
+  (cd ios && pod install >&2)
+  stamp_save pods "${POD_INPUTS[@]}"
+fi
+
+# ---------------------------------------------------------------- icon + launch screen
+step "app icon & launch screen"
+CATALOG="$(find "ios/$SCHEME" -maxdepth 1 -name '*.xcassets' | head -1)"
+if [[ $TV == 1 ]]; then
+  # Apple TV icons are layered "brand assets": the project's own, or else ones made from the app icon.
+  TVICON=""; [[ -n "$ICON" ]] || TVICON="$(ruby "$ROOT/lib/tv-icon.rb" ios "$SCHEME")"
+  if [[ -n "$TVICON" ]]; then log "Apple TV icon: $TVICON"
+  else
+    ICON_SRC="${ICON:-$(node "$ROOT/lib/expo-icon.mjs" "$STAGE")}"
+    if [[ -n "$ICON_SRC" && -n "$CATALOG" ]]; then
+      TVICON=RniosTVIcon
+      log "no Apple TV icon in the project, so making one from $ICON_SRC (for your own, set appleTVImages: docs/TVOS.md)"
+      rm -rf "$CATALOG/$TVICON.brandassets"
+      bash "$ROOT/lib/gen-tvicon.sh" "$ICON_SRC" "$CATALOG/$TVICON.brandassets"
+    else
+      log "WARNING: no Apple TV icon and no PNG app icon to make one from, so App Store Connect would reject this build (docs/TVOS.md)"
+    fi
+  fi
+else
+# Xcode 14+ icon sets hold one 1024x1024 "universal" PNG and Xcode makes the sizes. AssetKit can't, so expand it.
+ICONSET="$CATALOG/AppIcon.appiconset/Contents.json"
+if [[ -z "$ICON" && -f "$ICONSET" ]]; then
+  SINGLE="$(jq -r 'if any(.images[]; .idiom=="iphone" and .filename) then empty
+    else first(.images[] | select(.filename and .size=="1024x1024" and (.appearances|not)) | .filename) // empty end' "$ICONSET")"
+  if [[ -n "$SINGLE" ]]; then
+    jq -e 'any(.images[]; .appearances)' "$ICONSET" >/dev/null && log "WARNING: dark/tinted app icon variants aren't supported; using the light icon"
+    cp "$CATALOG/AppIcon.appiconset/$SINGLE" "$WORK/icon-1024.png"; ICON="$WORK/icon-1024.png"
+    rm -rf "$CATALOG/AppIcon.appiconset"
+  fi
+fi
+[[ -z "$ICON" || -z "$CATALOG" ]] || rm -rf "$CATALOG/AppIcon.appiconset"     # --icon replaces the project's icon
+if [[ -n "$CATALOG" && ! -d "$CATALOG/AppIcon.appiconset" ]] || ! ls "$CATALOG"/AppIcon.appiconset/*.png >/dev/null 2>&1; then
+  ICON_SRC="${ICON:-$(node "$ROOT/lib/expo-icon.mjs" "$STAGE")}"
+  if [[ -z "$ICON_SRC" ]]; then
+    log "WARNING: no PNG app icon found (pass --icon <1024x1024.png> or set expo.icon); using a placeholder"
+    ICON_SRC="$WORK/placeholder-icon.png"
+    convert -size 1024x1024 gradient:'#4f46e5-#06b6d4' -gravity center -pointsize 300 -fill white \
+      -annotate 0 "$(basename "$PROJECT" | cut -c1-2 | tr '[:lower:]' '[:upper:]')" "$ICON_SRC"
+  fi
+  log "generating AppIcon.appiconset from $ICON_SRC"
+  rm -rf "$CATALOG/AppIcon.appiconset"
+  bash "$ROOT/lib/gen-appicon.sh" "$ICON_SRC" "$CATALOG/AppIcon.appiconset"
+fi
+fi
+LS_ARGS=()
+[[ -d "$CATALOG/SplashScreenBackground.colorset" ]] && LS_ARGS+=(--launch-screen-color SplashScreenBackground)
+[[ -d "$CATALOG/SplashScreenLogo.imageset" ]] && LS_ARGS+=(--launch-screen-image SplashScreenLogo)
+[[ ${#LS_ARGS[@]} -gt 0 ]] || LS_ARGS+=(--launch-screen-color "")
+ruby "$ROOT/lib/patch_project.rb" ios "$SCHEME" "$ACTOOL" "$PLATFORM" "${TVICON:-}" >&2
+
+# ---------------------------------------------------------------- native build
+step "native build ($CONFIG) via xtool/SwiftBuild"
+APP="$("$ROOT/lib/native-build.sh" "$STAGE/ios" "$WORKSPACE" "$SCHEME" "$CONFIG" "$WORK/out" "$PLATFORM")"
+[[ -d "$APP" ]] || die "native build produced no .app"
+log "built $APP"
+
+# ---------------------------------------------------------------- finalize bundle
+step "finalize Info.plist & bundle"
+MIN_OS=""   # tvOS: the build already wrote TVOS_DEPLOYMENT_TARGET
+[[ $TV == 1 ]] || MIN_OS="$(jq -r '.["ios.deploymentTarget"] // empty' ios/Podfile.properties.json 2>/dev/null || true)"
+VERSION_ARGS=(); [[ ! -f "$VERSIONS" ]] || VERSION_ARGS=(--versions "$VERSIONS")
+python3 "$ROOT/lib/finalize_plist.py" --plist "$APP/Info.plist" --sdk "$SDK" --xcode-info "$XCODE_INFO" \
+  "${VERSION_ARGS[@]}" ${MIN_OS:+--min-os "$MIN_OS"} ${RNIOS_DEVICE_FAMILY:+--device-family "$RNIOS_DEVICE_FAMILY"} "${LS_ARGS[@]}"
+if [[ -f "$APP/Expo.plist" ]]; then
+  python3 - "$APP/Expo.plist" "$EAS_CHANNEL" <<'PY'
+import plistlib, sys
+path, channel = sys.argv[1:]
+d = plistlib.load(open(path, "rb"))
+if channel:
+    d.setdefault("EXUpdatesRequestHeaders", {})["expo-channel-name"] = channel
+    plistlib.dump(d, open(path, "wb"), fmt=plistlib.FMT_BINARY)
+elif d.get("EXUpdatesEnabled") and d.get("EXUpdatesURL") and "expo-channel-name" not in d.get("EXUpdatesRequestHeaders", {}):
+    print("[build-ipa] WARNING: no update channel, so this build won't get EAS Updates; pass --eas-profile <name>", file=sys.stderr)
+PY
+fi
+"$ROOT/lib/check-bundle.sh" "$APP"
+
+# ---------------------------------------------------------------- unsigned bundle (built here, signed elsewhere)
+ENT="$(find "ios/$SCHEME" -maxdepth 1 -name '*.entitlements' | head -1)"
+EXTMAP="$STAGE/ios/rnios-extensions.json"
+if [[ $UNSIGNED == 1 ]]; then
+  step "unsigned bundle"
+  APPNAME="$(basename "$APP" .app)"
+  [[ -n "$OUT" ]] || OUT="$PROJECT/build/$APPNAME$([[ $TV == 0 ]] || echo -tv)$([[ $DEV == 0 ]] || echo -dev)-unsigned.tar"
+  mkdir -p "$(dirname "$OUT")"
+  rm -rf "$WORK/unsigned" && mkdir -p "$WORK/unsigned"
+  [[ -z "$ENT" ]] || cp "$ENT" "$WORK/unsigned/app.entitlements"
+  [[ ! -f "$EXTMAP" ]] || cp "$EXTMAP" "$WORK/unsigned/rnios-extensions.json"
+  printf '{"dev": %s}\n' "$DEV" > "$WORK/unsigned/rnios-bundle.json"
+  tar -cf "$OUT" -C "$WORK/unsigned" . -C "$(dirname "$APP")" "$APPNAME.app"
+  log "wrote $OUT ($(du -h "$OUT" | cut -f1)); sign it with: build-ipa <project> --sign-only $OUT [--link|--upload...]"
+  timings
+  echo "$OUT"
+  exit 0
+fi
+finish
+timings
+echo "$OUT"

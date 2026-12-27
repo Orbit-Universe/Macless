@@ -1,0 +1,14 @@
+# build output
+build/
+*.ipa
+*.apk
+*.aab
+*.tar
+tools/rnios-actool/.build/
+# secrets: never commit these
+.env*
+*.p12
+*.p8
+*.mobileprovision
+*.jks
+*.keystore

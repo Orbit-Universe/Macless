@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Minimal xcodebuild stand-in for Linux. Answers the version queries CocoaPods and React Native's
+# pod scripts make, and builds SwiftPM package schemes for pod scripts that run a nested
+# `xcodebuild build -scheme X` in a package directory (Expo's ExpoModulesJSI).
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+XCODE_VER="${RNIOS_XCODE_VERSION:-26.4}"
+XCODE_BUILD="${RNIOS_XCODE_BUILD:-17E192}"
+case "${1:-}" in
+  -version)
+    echo "Xcode $XCODE_VER"
+    echo "Build version $XCODE_BUILD"; exit 0 ;;
+  -showsdks)
+    [[ "${RNIOS_PLATFORM:-}" != appletvos ]] || { echo "tvOS SDKs:"; echo "	tvOS ${RNIOS_SDK_VERSION:-26.4}	-sdk appletvos${RNIOS_SDK_VERSION:-26.4}"; exit 0; }
+    echo "iOS SDKs:"; echo "	iOS ${RNIOS_SDK_VERSION:-26.4}	-sdk iphoneos${RNIOS_SDK_VERSION:-26.4}"; exit 0 ;;
+esac
+is_build=0; has_scheme=0
+for a in "$@"; do
+  [[ "$a" == build ]] && is_build=1
+  [[ "$a" == -scheme ]] && has_scheme=1
+done
+if [[ $is_build == 1 && $has_scheme == 1 && -f Package.swift ]]; then
+  exec python3 "$here/../../spm-ios-framework.py" "$@"
+fi
+echo "xcodebuild shim: unsupported invocation: $*" >&2
+exit 1

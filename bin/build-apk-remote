@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# build-apk-remote — build an Expo / React Native app for Android on the build server, and sign it here.
+#
+# usage: build-apk-remote <project-dir> [options]
+#   --eas-profile <name>   use this eas.json build profile's env and update channel (as EAS does)
+#   --aab                  build an App Bundle (for Google Play) instead of an APK
+#   --all-abis             build for every CPU type (default: arm64-v8a only, which every recent phone uses)
+#   --version-code <n>     set versionCode (Play needs it higher than the last upload; EAS normally counts it)
+#   --clean                regenerate android/ and rebuild (unchanged code still comes from the compile caches)
+#   --no-cache             don't use or fill the compile caches (ccache, Gradle build cache)
+#   --install              install the APK on the Android phone connected to this PC (adb)
+#   -o <file>              output path (default <project>/build/<name>[-<profile>].apk or .aab)
+#
+# The server runs lib/android-build.sh in the rnios-android Docker image (docs/REMOTE-BUILD.md), in a container
+# capped in memory and CPU like the iOS builds. It signs with the project's debug key; this script re-signs with the
+# real key when one is given, so the key and its passwords never leave this PC:
+# env: ANDROID_KEYSTORE           keystore file (.jks / .keystore); without it the debug-signed build is kept
+#      ANDROID_KEYSTORE_PASSWORD  its password; ANDROID_KEY_ALIAS the key's alias; ANDROID_KEY_PASSWORD (default: same)
+#      RNIOS_REMOTE (required), RNIOS_REMOTE_HOME, RNIOS_CONTAINER_HOME, RNIOS_REMOTE_MEM (7g), RNIOS_REMOTE_SWAP (2g), RNIOS_REMOTE_CPUS (8),
+#      RNIOS_REMOTE_JOBS (3 Gradle workers), RNIOS_NINJA_JOBS (2 C++ jobs per worker), RNIOS_SSH: as build-ipa-remote
+#      ANDROID_SDK_WIN  the PC's Android SDK (default %LOCALAPPDATA%\Android\Sdk); RNIOS_JAVA a Windows java.exe
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+log() { printf '\033[1;32m[build-apk-remote]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31m[build-apk-remote] error:\033[0m %s\n' "$*" >&2; exit 1; }
+
+REMOTE="${RNIOS_REMOTE:-}"
+[[ -n "$REMOTE" ]] || die "set RNIOS_REMOTE to your build server's ssh target (user@host); see docs/REMOTE-BUILD.md"
+RHOME="${RNIOS_REMOTE_HOME:-}"   # filled in from the server's $HOME below when unset
+MEM="${RNIOS_REMOTE_MEM:-7g}"; SWAP="${RNIOS_REMOTE_SWAP:-2g}"; CPUS="${RNIOS_REMOTE_CPUS:-8}"; JOBS="${RNIOS_REMOTE_JOBS:-3}"
+if [[ -n "${RNIOS_SSH:-}" ]]; then SSH="$RNIOS_SSH"
+elif [[ -x /mnt/c/Windows/System32/OpenSSH/ssh.exe ]]; then SSH=/mnt/c/Windows/System32/OpenSSH/ssh.exe
+else SSH=ssh; fi
+CHOME="${RNIOS_CONTAINER_HOME:-$HOME}"
+IMAGE=rnios-android
+
+PROJECT=""; FORMAT=apk; ABIS=arm64-v8a; EASPROFILE=""; VCODE=""; CLEAN=0; INSTALL=0; OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --eas-profile) EASPROFILE="$2"; shift 2 ;;
+    --aab) FORMAT=aab; shift ;;
+    --all-abis) ABIS=armeabi-v7a,arm64-v8a,x86,x86_64; shift ;;
+    --version-code) [[ "$2" =~ ^[0-9]+$ ]] || die "--version-code needs a number"; VCODE="$2"; shift 2 ;;
+    --clean) CLEAN=1; shift ;;
+    --no-cache) NOCACHE=1; shift ;;
+    --install) INSTALL=1; shift ;;
+    -o|--output) OUT="$(realpath -m "$2")"; shift 2 ;;
+    -h|--help) sed -n '2,/^set -/{/^set -/d;p}' "$0"; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) [[ -z "$PROJECT" ]] && PROJECT="$1" || die "extra argument $1"; shift ;;
+  esac
+done
+[[ -n "$PROJECT" ]] || die "usage: build-apk-remote <project-dir> [options]"
+[[ $INSTALL == 0 || $FORMAT == apk ]] || die "--install needs an APK (no --aab)"
+PROJECT="$(cd "$PROJECT" && pwd)"
+[[ -f "$PROJECT/package.json" ]] || die "$PROJECT has no package.json"
+[[ -d "$PROJECT/node_modules" ]] || die "$PROJECT has no node_modules: install its packages first (npm ci)"
+NAME="$(basename "$PROJECT")"
+FILE="$NAME${EASPROFILE:+-$EASPROFILE}.$FORMAT"
+[[ -n "$OUT" ]] || OUT="$PROJECT/build/$FILE"
+
+# The PC's Android SDK and Java: for the licences the server needs and for signing / installing here.
+if [[ -z "${ANDROID_SDK_WIN:-}" ]]; then
+  ANDROID_SDK_WIN="$(wslpath "$(/mnt/c/Windows/System32/cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")/Android/Sdk"
+fi
+[[ -f "$ANDROID_SDK_WIN/licenses/android-sdk-license" ]] \
+  || die "no Android SDK licences in $ANDROID_SDK_WIN (install Android Studio's SDK, or set ANDROID_SDK_WIN)"
+if [[ -z "${RNIOS_JAVA:-}" ]]; then
+  for j in /mnt/c/Program\ Files/Android/Android\ Studio/jbr/bin/java.exe /mnt/c/Program\ Files/Eclipse\ Adoptium/*/bin/java.exe \
+           /mnt/c/Program\ Files/Java/*/bin/java.exe /mnt/c/Program\ Files/Microsoft/jdk-*/bin/java.exe; do
+    [[ -x "$j" ]] && { RNIOS_JAVA="$j"; break; }
+  done
+fi
+BT="$(ls -d "$ANDROID_SDK_WIN"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
+APKSIGNER="${BT}lib/apksigner.jar"
+win() { wslpath -w "$1"; }
+apksigner() { "$RNIOS_JAVA" -jar "$(win "$APKSIGNER")" "$@"; }
+
+q() { printf '%q ' "$@"; }
+rsh() { "$SSH" -o BatchMode=yes "$REMOTE" "$@" </dev/null; }
+[[ -n "$RHOME" ]] || RHOME="$(rsh 'printf %s "$HOME"' | tr -d '\r')/rnios-build/home"
+# rsync's far end runs in the rnios-builder image, so the server needs no rsync of its own.
+RSYNC_PATH="docker run --rm -i -v $RHOME:$CHOME rnios-builder rsync"
+rs() { rsync -a --delete -z -e "$SSH -o BatchMode=yes" --rsync-path="$RSYNC_PATH" "$@"; }
+
+t0=$SECONDS
+rsh "docker image inspect $IMAGE rnios-builder >/dev/null" || die "no $IMAGE or rnios-builder image on $REMOTE: see docs/REMOTE-BUILD.md"
+# One build at a time on the server: two capped builds together can exceed its memory, next to live services.
+busy="$(rsh 'docker ps --format "{{.Names}}" | grep -E "^rnios-(build|android)-" || true' | tr -d '\r' | paste -sd' ')"
+[[ -z "$busy" || -n "${RNIOS_REMOTE_PARALLEL:-}" ]] || die "another build is running on $REMOTE ($busy); wait for it to finish"
+log "syncing the pipeline and $NAME to $REMOTE"
+rs --mkpath --exclude tools/usbmuxd/ --exclude node_modules/ "$ROOT/" "$REMOTE:$CHOME/rnios/repo/"
+# The same copy the iOS builds use: no secrets (.env*), no git history, no local build output.
+rs --mkpath --exclude '.env*' --exclude .git/ --exclude /build/ --exclude /android/ \
+  "$PROJECT/" "$REMOTE:$CHOME/rnios/apps/$NAME/"
+rs --mkpath "$ANDROID_SDK_WIN/licenses/" "$REMOTE:$CHOME/android-sdk/licenses/"
+log "synced in $((SECONDS - t0)) s; building on $REMOTE (cap $MEM + $SWAP swap, $CPUS CPUs, $JOBS workers)"
+
+ROUT="$CHOME/rnios/out/$FILE"
+rsh "docker run --rm --name rnios-android-$NAME --memory $MEM --memory-swap $(( ${MEM%g} + ${SWAP%g} ))g --cpus $CPUS \
+  --cpu-shares 256 -e RNIOS_FORMAT=$FORMAT -e RNIOS_ABIS=$ABIS -e RNIOS_EAS_PROFILE=$(q "$EASPROFILE") \
+  -e RNIOS_VERSION_CODE=$VCODE -e RNIOS_CLEAN=$CLEAN -e RNIOS_NO_CACHE=${NOCACHE:-0} -e RNIOS_JOBS=$JOBS -e RNIOS_NINJA_JOBS=${RNIOS_NINJA_JOBS:-2} \
+  -v $RHOME:$CHOME $IMAGE bash $CHOME/rnios/repo/lib/android-build.sh $(q "$NAME" "$ROUT")" \
+  || die "remote build failed (log above; if it stopped with no error, it hit the memory cap)"
+
+mkdir -p "$(dirname "$OUT")"
+# rsync from the container corrupts its stream in this direction, so copy with cat and compare checksums.
+HOST_OUT="$RHOME${ROUT#"$CHOME"}"
+rsh "cat $(q "$HOST_OUT")" > "$OUT.part"
+[[ "$(sha256sum < "$OUT.part" | cut -c1-64)" == "$(rsh "sha256sum < $(q "$HOST_OUT")" | cut -c1-64)" ]] \
+  || { rm -f "$OUT.part"; die "the build copied from $REMOTE doesn't match; run again"; }
+log "built remotely in $((SECONDS - t0)) s"
+
+if [[ -n "${ANDROID_KEYSTORE:-}" ]]; then
+  [[ -f "$ANDROID_KEYSTORE" ]] || ANDROID_KEYSTORE="$(wslpath "$ANDROID_KEYSTORE" 2>/dev/null || true)"
+  [[ -f "$ANDROID_KEYSTORE" ]] || die "ANDROID_KEYSTORE file not found"
+  [[ -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" ]] \
+    || die "set ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS with ANDROID_KEYSTORE"
+  [[ -x "${RNIOS_JAVA:-}" ]] || die "no Java on this PC to sign with (set RNIOS_JAVA to a java.exe)"
+  export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" ANDROID_KEYSTORE_PASSWORD
+  # Passed to the Windows tools as environment variables, never on a command line.
+  export WSLENV="${WSLENV:+$WSLENV:}ANDROID_KEYSTORE_PASSWORD:ANDROID_KEY_PASSWORD"
+  log "signing with $(basename "$ANDROID_KEYSTORE") ($ANDROID_KEY_ALIAS)"
+  if [[ $FORMAT == apk ]]; then
+    [[ -f "$APKSIGNER" ]] || die "no apksigner in $ANDROID_SDK_WIN/build-tools"
+    apksigner sign --ks "$(win "$ANDROID_KEYSTORE")" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+      --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD --out "$(win "$OUT")" "$(win "$OUT.part")"
+    rm -f "$OUT.part" "$OUT.idsig"
+  else
+    # An App Bundle is signed like a jar: drop the debug signature, then sign with jarsigner.
+    zip -qd "$OUT.part" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.EC' 'META-INF/*.DSA' 'META-INF/MANIFEST.MF' || true
+    "$(dirname "$RNIOS_JAVA")/jarsigner.exe" -keystore "$(win "$ANDROID_KEYSTORE")" -storepass:env ANDROID_KEYSTORE_PASSWORD \
+      -keypass:env ANDROID_KEY_PASSWORD -sigalg SHA256withRSA -digestalg SHA-256 "$(win "$OUT.part")" "$ANDROID_KEY_ALIAS" >&2
+    mv "$OUT.part" "$OUT"
+  fi
+else
+  mv "$OUT.part" "$OUT"
+  log "no ANDROID_KEYSTORE: kept the debug signature (fine to install for testing; Google Play won't accept it," \
+      "and it can't update a copy installed from Play)"
+fi
+
+if [[ $FORMAT == apk && -x "${RNIOS_JAVA:-}" && -f "$APKSIGNER" ]]; then
+  certs="$(apksigner verify --print-certs "$(win "$OUT")" | tr -d '\r')" || die "apksigner can't verify $OUT"
+  log "signature verifies; signed by $(grep -m1 -oP 'certificate DN: \K.*' <<<"$certs")"
+fi
+log "done: $OUT ($(du -h "$OUT" | cut -f1)) in $((SECONDS - t0)) s"
+
+if [[ $INSTALL == 1 ]]; then
+  ADB="$ANDROID_SDK_WIN/platform-tools/adb.exe"
+  [[ -x "$ADB" ]] || die "no adb in $ANDROID_SDK_WIN/platform-tools"
+  "$ADB" devices | tr -d '\r' | grep -qw device$ || die "no Android phone connected to this PC (USB debugging on?)"
+  log "installing on $("$ADB" shell getprop ro.product.model | tr -d '\r')"
+  "$ADB" install -r "$(win "$OUT")" >&2 || die "adb install failed (INSTALL_FAILED_UPDATE_INCOMPATIBLE: the phone has a copy signed with another key; uninstall it first)"
+fi

@@ -1,0 +1,42 @@
+#!/bin/bash
+# Linux stand-in for macOS ditto(1), plain-copy forms only, as used by CocoaPods script phases
+# (e.g. "Copy generated compatibility header": ditto <pod>.modulemap $BUILT_PRODUCTS_DIR/<Mod>.modulemap).
+#   ditto [flags] SRC DST          file -> file, file -> existing dir, or dir contents merged into DST
+#   ditto [flags] SRC... DSTDIR    several sources into a directory
+# Parent directories of DST are created. A symlinked source file is copied as the file it points to,
+# so a relative link (Pods/Headers/Public/*) doesn't end up dangling at the destination.
+# Archive modes (-c/-x/-k) are not supported.
+set -euo pipefail
+args=()
+for a in "$@"; do
+  case "$a" in
+    -c|-x|-k|--sequesterRsrc) echo "ditto shim: archive mode ($a) is not supported on Linux" >&2; exit 1 ;;
+    --) ;;
+    -*) ;;   # -V, -v, --rsrc, --noqtn, --noextattr, --norsrc, --nocache ... : no meaning here
+    *) args+=("$a") ;;
+  esac
+done
+(( ${#args[@]} >= 2 )) || { echo "usage: ditto SRC ... DST" >&2; exit 1; }
+dst="${args[-1]}"; unset 'args[-1]'
+
+copy_one() {  # $1 src, $2 dst
+  local src="$1" d="$2"
+  if [[ -d "$src" ]]; then
+    mkdir -p "$d"
+    cp -RPp "$src/." "$d/"          # merge directory contents, keep links inside the tree as links
+  else
+    [[ -e "$src" ]] || { echo "ditto: $src: No such file or directory" >&2; return 1; }
+    if [[ -d "$d" ]]; then d="$d/$(basename "$src")"; else mkdir -p "$(dirname "$d")"; fi
+    rm -f "$d"                      # replace rather than write through an existing link
+    cp -Lp "$src" "$d"
+  fi
+}
+
+if (( ${#args[@]} > 1 )); then
+  mkdir -p "$dst"
+  for s in "${args[@]}"; do
+    if [[ -d "$s" ]]; then copy_one "$s" "$dst/$(basename "$s")"; else copy_one "$s" "$dst"; fi
+  done
+else
+  copy_one "${args[0]}" "$dst"
+fi
