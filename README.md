@@ -160,28 +160,37 @@ asc profiles download --id <profile id> --output myapp-adhoc.mobileprovision
 
 ## Install from a link
 
-Like EAS internal distribution: a page served from your PC, where you tap **Install**. The page and the app go over
+Like EAS internal distribution: a page served from your PC, with one card per app and separate **Install on iPhone** and
+**Download for Android** buttons for the platforms you have built. The page and the app go over
 [Tailscale](https://tailscale.com), a private network between your own devices, so nothing is put on the internet.
 
 **Once:**
 
-1. Install Tailscale on the PC (on Windows, not inside WSL) and on the iPhone, signed in to the same account.
+1. Install Tailscale on the PC (on Windows, not inside WSL) and on the phone, signed in to the same account.
 2. Turn on HTTPS certificates at <https://login.tailscale.com/admin/dns>. iOS only installs apps over HTTPS.
-3. Set `IOS_ADHOC_PROFILE_PATH` and the `.p12` variables ([Signing](#signing)).
+3. For iPhone builds, set `IOS_ADHOC_PROFILE_PATH` and the `.p12` variables ([Signing](#signing)). For Android builds, set up the
+   [build server](#building-on-another-machine-and-android).
 
 **For each build:**
 
 ```bash
-macless build ~/apps/MyApp --link            # build, sign, put it on the install page
+macless build ~/apps/MyApp --link            # iPhone: build, sign, put it on the install page
+macless build ~/apps/MyApp --android --link  # Android: the same, compiled on your build server
 macless serve                                # serve the page until Ctrl+C
 ```
 
-Open the address `macless serve` prints (`https://<your-pc>.<tailnet>.ts.net:8444/`) on the iPhone and tap **Install**. The app appears on
-the Home Screen. If iOS asks for Developer Mode, turn it on in Settings > Privacy & Security.
+Open the address `macless serve` prints (`https://<your-pc>.<tailnet>.ts.net:8444/`) on the phone and tap the button for it.
 
-* The page lists the latest build of every app you've built with `--link`. New builds replace old ones, even while `macless serve` is running.
+* **iPhone:** the app appears on the Home Screen. If iOS asks for Developer Mode, turn it on in Settings > Privacy & Security.
+* **Android:** the browser downloads the `.apk`; open it when it's done. The first time, Android asks you to allow installs from that browser.
+
+Good to know:
+
+* The page lists the latest iPhone and Android build of every app you've built with `--link`. The two share a card when the iOS bundle ID and
+  the Android package name are the same. New builds replace old ones of the same platform, even while `macless serve` is running.
 * The PC has to be on, with `macless serve` running, only while you install. The app works without it afterwards.
 * **An installed app with the same bundle ID is replaced,** including one from the App Store or TestFlight.
+* **Android won't install over a copy signed with another key,** such as one from Google Play. Uninstall that copy first (this deletes its data).
 * `--link` builds receive EAS Updates if you built with an `--eas-profile` that has a channel.
 
 ## Development builds and the dev server
@@ -204,6 +213,7 @@ export default {
   name: dev ? "MyApp (Dev)" : "MyApp",
   slug: "myapp",
   ios: { bundleIdentifier: dev ? "com.you.myapp.dev" : "com.you.myapp" },
+  android: { package: dev ? "com.you.myapp.dev" : "com.you.myapp" },
   // ...
 };
 ```
@@ -220,10 +230,11 @@ Then make an ad hoc profile for `com.you.myapp.dev`, and do the Tailscale steps 
 
 ```bash
 export IOS_ADHOC_PROFILE_PATH=~/.appstoreconnect/myapp-dev-adhoc.mobileprovision
-macless build ~/apps/MyApp --dev --link --eas-profile development   # Debug build, signed, put on the install page
+macless build ~/apps/MyApp --dev --link --eas-profile development             # iPhone
+macless build ~/apps/MyApp --android --dev --link --eas-profile development   # Android
 ```
 
-Add `--remote` to compile on your [build server](#building-on-another-machine-and-android).
+Each makes a debug build and puts it on the install page. Android needs no profile or certificate for this. Add `--remote` to the iPhone build to compile it on your [build server](#building-on-another-machine-and-android).
 
 ### 3. Start the dev server
 
@@ -235,16 +246,16 @@ This one command runs two things until you press Ctrl+C:
 
 | | Address | What it is |
 |---|---|---|
-| Install page | `https://<your-pc>.<tailnet>.ts.net:8444/` | where the iPhone installs the build |
+| Install page | `https://<your-pc>.<tailnet>.ts.net:8444/` | where the phone installs the build |
 | Dev server | `https://<your-pc>.<tailnet>.ts.net:8445` | `npx expo start --dev-client` for this project, reachable from the phone |
 
-On the iPhone, open the install page and:
+On the phone, open the install page and:
 
-1. Tap **Install** and wait for the app to appear on the Home Screen.
+1. Tap **Install on iPhone** or **Download for Android**, and wait until the app is installed.
 2. Go back to the page and tap **Open and connect to the dev server**.
 
 The app opens and loads your JavaScript. You can also open the app yourself and enter the dev server address there, or scan
-the QR code in the terminal with the Camera app. It works from anywhere the phone has Tailscale on, not only on the same Wi-Fi.
+the QR code in the terminal. An iPhone and an Android phone can be connected at the same time. It works from anywhere the phone has Tailscale on, not only on the same Wi-Fi.
 
 ### 4. Work on the app
 
@@ -263,7 +274,7 @@ the QR code in the terminal with the Camera app. It works from anywhere the phon
 |---|---|
 | JavaScript, TypeScript, styles, images | nothing: it reloads |
 | `.env` values or `babel`/`metro` config | restart `macless serve` |
-| a package with native code, a config plugin, Expo or React Native version | `macless build --dev --link`, then install again |
+| a package with native code, a config plugin, Expo or React Native version | `macless build --dev --link` (with `--android` for Android), then install again |
 | app name, icon, permissions, bundle ID or other native settings in the app config | the same |
 
 Development builds keep their own cache, about 5 GB per project, so they don't slow down your release builds. They are debug
@@ -307,7 +318,7 @@ The options of `macless build` you'll use most:
 
 | Option | Effect |
 |---|---|
-| `--link` | sign with the ad hoc profile and put it on the install page |
+| `--link` | put it on the install page (iPhone: signed with the ad hoc profile) |
 | `--dev` | development build (Debug, needs `expo-dev-client`) |
 | `--upload` | send it to App Store Connect after building |
 | `--eas-profile <name>` | use this `eas.json` profile's `env` and update channel |
@@ -327,6 +338,7 @@ limit, and signs on your PC, so keys and profiles never leave it. Useful when th
 ```bash
 export RNIOS_REMOTE=you@your-server
 macless build ~/apps/MyApp --remote --link
+macless build ~/apps/MyApp --android --link         # APK, put on the install page
 macless build ~/apps/MyApp --android --install      # APK, installed on a connected phone with adb
 ```
 
@@ -337,7 +349,7 @@ pass `--eas-profile`. One build runs on the server at a time. Setting up the ser
 
 Projects that use `react-native-tvos` and `@react-native-tvos/config-tv` build into tvOS `.ipa`s with the same commands; add
 `--tv` when a project targets both phone and TV. Layered app icons and top shelf images are compiled too. It needs a tvOS
-provisioning profile, and the install page and dev builds are for iPhones only. Setup, icons, signing and limits:
+provisioning profile, and the install page and dev builds are for phones only. Setup, icons, signing and limits:
 [docs/TVOS.md](docs/TVOS.md).
 
 ## Install on an iPhone over USB
@@ -463,6 +475,8 @@ own too. The project was first called rnios, so its settings (`RNIOS_...`), cach
 * **Expo says port 8081 is in use:** stop the other dev server first. The phone's address always leads to port 8081, so letting Expo pick
   another port doesn't work.
 * **There's no "Open and connect" button:** the last `--link` build of that app wasn't a `--dev` build.
+* **There's no Android button, or iPhone and Android are on separate cards:** build with `--android --link`, and use the same ID for
+  `ios.bundleIdentifier` and `android.package`.
 * **Changes don't appear:** you're probably editing a copy outside WSL.
 * **"Cannot find native module":** a package with native code was added after the build. Build with `--dev --link` and install again.
 

@@ -6,11 +6,11 @@
 #   macless build <project> [options]       build and sign an .ipa on this machine
 #   macless build <project> --remote ...    compile on your build server, sign here (docs/REMOTE-BUILD.md)
 #   macless build <project> --android ...   build an Android APK or App Bundle on your build server
-#   macless serve [project]                 serve the install page and the project's dev server to your iPhone
+#   macless serve [project]                 serve the install page and the project's dev server to your phone
 #   macless help [build|remote|android]     this text, or every option of one kind of build
 #
 # common build options:
-#   --link                  sign for your registered iPhones and put the app on the install page
+#   --link                  put the app on the install page, for your registered iPhones or, with --android, Android phones
 #   --dev --link            the same, as a development build
 #   --upload                send it to App Store Connect (TestFlight)
 #   --tv                    the Apple TV version of a phone and TV project

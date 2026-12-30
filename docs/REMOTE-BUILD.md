@@ -80,7 +80,9 @@ image (Ubuntu 24.04, JDK 17, ccache, `libatomic1` for Node).
 
 ```bash
 macless build ~/apps/MyApp --android --eas-profile production                          # release APK
+macless build ~/apps/MyApp --android --eas-profile production --link                   # ...put on the install page
 macless build ~/apps/MyApp --android --eas-profile production --install                # ...installed with adb
+macless build ~/apps/MyApp --android --dev --link                                      # development build (expo-dev-client)
 macless build ~/apps/MyApp --android --eas-profile production --aab --version-code 42  # App Bundle for Google Play
 ```
 

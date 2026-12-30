@@ -4,10 +4,12 @@
 # usage: build-apk-remote <project-dir> [options]
 #   --eas-profile <name>   use this eas.json build profile's env and update channel (as EAS does)
 #   --aab                  build an App Bundle (for Google Play) instead of an APK
+#   --dev                  a development build (needs expo-dev-client): the debug variant, JavaScript from the dev server
 #   --all-abis             build for every CPU type (default: arm64-v8a only, which every recent phone uses)
 #   --version-code <n>     set versionCode (Play needs it higher than the last upload; EAS normally counts it)
 #   --clean                regenerate android/ and rebuild (unchanged code still comes from the compile caches)
 #   --no-cache             don't use or fill the compile caches (ccache, Gradle build cache)
+#   --link                 put the APK on the install page, next to the iPhone build (see macless serve)
 #   --install              install the APK on the Android phone connected to this PC (adb)
 #   -o <file>              output path (default <project>/build/<name>[-<profile>].apk or .aab)
 #
@@ -34,15 +36,17 @@ else SSH=ssh; fi
 CHOME="${RNIOS_CONTAINER_HOME:-$HOME}"
 IMAGE=rnios-android
 
-PROJECT=""; FORMAT=apk; ABIS=arm64-v8a; EASPROFILE=""; VCODE=""; CLEAN=0; INSTALL=0; OUT=""
+PROJECT=""; FORMAT=apk; ABIS=arm64-v8a; EASPROFILE=""; VCODE=""; CLEAN=0; DEV=0; LINK=0; INSTALL=0; OUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --eas-profile) EASPROFILE="$2"; shift 2 ;;
     --aab) FORMAT=aab; shift ;;
+    --dev) DEV=1; shift ;;
     --all-abis) ABIS=armeabi-v7a,arm64-v8a,x86,x86_64; shift ;;
     --version-code) [[ "$2" =~ ^[0-9]+$ ]] || die "--version-code needs a number"; VCODE="$2"; shift 2 ;;
     --clean) CLEAN=1; shift ;;
     --no-cache) NOCACHE=1; shift ;;
+    --link) LINK=1; shift ;;
     --install) INSTALL=1; shift ;;
     -o|--output) OUT="$(realpath -m "$2")"; shift 2 ;;
     -h|--help) sed -n '2,/^set -/{/^set -/d;p}' "$0"; exit 0 ;;
@@ -52,6 +56,8 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$PROJECT" ]] || die "usage: build-apk-remote <project-dir> [options]"
 [[ $INSTALL == 0 || $FORMAT == apk ]] || die "--install needs an APK (no --aab)"
+[[ $LINK == 0 || $FORMAT == apk ]] || die "--link needs an APK (no --aab): phones can't install an App Bundle"
+[[ $DEV == 0 || $FORMAT == apk ]] || die "--dev makes an APK (no --aab)"
 PROJECT="$(cd "$PROJECT" && pwd)"
 [[ -f "$PROJECT/package.json" ]] || die "$PROJECT has no package.json"
 [[ -d "$PROJECT/node_modules" ]] || die "$PROJECT has no node_modules: install its packages first (npm ci)"
@@ -73,6 +79,10 @@ if [[ -z "${RNIOS_JAVA:-}" ]]; then
 fi
 BT="$(ls -d "$ANDROID_SDK_WIN"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
 APKSIGNER="${BT}lib/apksigner.jar"
+if [[ $LINK == 1 ]]; then          # checked before the build, not after it
+  export RNIOS_AAPT2="${BT}aapt2.exe"; [[ -x "$RNIOS_AAPT2" ]] || die "--link: no aapt2 in $ANDROID_SDK_WIN/build-tools"
+  source "$ROOT/lib/tailscale-url.sh"
+fi
 win() { wslpath -w "$1"; }
 apksigner() { "$RNIOS_JAVA" -jar "$(win "$APKSIGNER")" "$@"; }
 
@@ -99,7 +109,7 @@ log "synced in $((SECONDS - t0)) s; building on $REMOTE (cap $MEM + $SWAP swap, 
 ROUT="$CHOME/rnios/out/$FILE"
 rsh "docker run --rm --name rnios-android-$NAME --memory $MEM --memory-swap $(( ${MEM%g} + ${SWAP%g} ))g --cpus $CPUS \
   --cpu-shares 256 -e RNIOS_FORMAT=$FORMAT -e RNIOS_ABIS=$ABIS -e RNIOS_EAS_PROFILE=$(q "$EASPROFILE") \
-  -e RNIOS_VERSION_CODE=$VCODE -e RNIOS_CLEAN=$CLEAN -e RNIOS_NO_CACHE=${NOCACHE:-0} -e RNIOS_JOBS=$JOBS -e RNIOS_NINJA_JOBS=${RNIOS_NINJA_JOBS:-2} \
+  -e RNIOS_VERSION_CODE=$VCODE -e RNIOS_CLEAN=$CLEAN -e RNIOS_DEV=$DEV -e RNIOS_NO_CACHE=${NOCACHE:-0} -e RNIOS_JOBS=$JOBS -e RNIOS_NINJA_JOBS=${RNIOS_NINJA_JOBS:-2} \
   -v $RHOME:$CHOME $IMAGE bash $CHOME/rnios/repo/lib/android-build.sh $(q "$NAME" "$ROUT")" \
   || die "remote build failed (log above; if it stopped with no error, it hit the memory cap)"
 
@@ -144,6 +154,12 @@ if [[ $FORMAT == apk && -x "${RNIOS_JAVA:-}" && -f "$APKSIGNER" ]]; then
   log "signature verifies; signed by $(grep -m1 -oP 'certificate DN: \K.*' <<<"$certs")"
 fi
 log "done: $OUT ($(du -h "$OUT" | cut -f1)) in $((SECONDS - t0)) s"
+
+if [[ $LINK == 1 ]]; then
+  URL="$(python3 "$ROOT/lib/install_page.py" publish "$OUT" "$APPS_DIR" "https://$TS_HOST:$APPS_HTTPS" \
+    $([[ $DEV == 0 ]] || echo "https://$TS_HOST:$METRO_HTTPS"))"   # only development builds use the dev server
+  log "open on your phone while macless serve is running: $URL"
+fi
 
 if [[ $INSTALL == 1 ]]; then
   ADB="$ANDROID_SDK_WIN/platform-tools/adb.exe"

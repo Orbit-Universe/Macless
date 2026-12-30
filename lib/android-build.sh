@@ -5,6 +5,7 @@
 #
 # usage: android-build.sh <name> <out-file>
 # env:   RNIOS_FORMAT apk|aab (default apk); RNIOS_ABIS (default arm64-v8a); RNIOS_EAS_PROFILE; RNIOS_VERSION_CODE;
+#        RNIOS_DEV=1 (the debug variant: a development build with expo-dev-client, no JavaScript inside);
 #        RNIOS_CLEAN=1 (regenerate android/ and drop compiled files); RNIOS_JOBS (Gradle workers, default 3);
 #        RNIOS_NINJA_JOBS (C++ jobs per native module, default 2); RNIOS_CCACHE_SIZE (default 10G); RNIOS_NO_CACHE=1
 set -euo pipefail
@@ -65,7 +66,7 @@ fi
 # android/ is regenerated when what it is made from changes: the Expo config, the installed packages, local plugins.
 step "reading the Expo config"
 npx expo config --json --type prebuild > .rnios-config.json || die "could not read the Expo config (npx expo config)"
-KEY="$( { cat .rnios-config.json; lockkey; find plugins modules -type f -print0 2>/dev/null | sort -z \
+KEY="$( { cat .rnios-config.json; lockkey; { find plugins modules -type f -print0 2>/dev/null || true; } | sort -z \
   | xargs -0r sha256sum; } | sha256sum | cut -c1-64)"
 if [[ "${RNIOS_CLEAN:-0}" == 1 || ! -d android || "$(cat .rnios-prebuild 2>/dev/null)" != "$KEY" ]]; then
   step "expo prebuild"
@@ -123,7 +124,8 @@ if [[ "${RNIOS_NO_CACHE:-0}" != 1 ]]; then
   else log "ccache isn't in the image (rebuild rnios-android): C++ is compiled without a cache"; fi
 fi
 
-TASK=assembleRelease; [[ $FORMAT == aab ]] && TASK=bundleRelease
+VARIANT=release; TASK=assembleRelease; [[ $FORMAT == aab ]] && TASK=bundleRelease
+[[ "${RNIOS_DEV:-0}" == 1 ]] && { VARIANT=debug; TASK=assembleDebug; }
 [[ "${RNIOS_CLEAN:-0}" == 1 ]] && rm -rf android/app/build android/app/.cxx
 gradle() {
   (cd android && ./gradlew "$@" "${CACHE_FLAGS[@]}" --no-daemon --console=plain --max-workers="$JOBS" -PreactNativeArchitectures="$ABIS" \
@@ -133,9 +135,11 @@ gradle() {
 # Two runs: the JavaScript steps (Metro bundle + Hermes, the expo-updates fingerprint) are Node processes of 2–3 GB, and
 # alongside the Gradle and Kotlin JVMs and the C++ jobs they pushed a large app past the 7 GB cap. Run alone first, they
 # are up to date in the second run.
-step "gradle: JavaScript bundle"
-gradle :app:createBundleReleaseJsAndAssets :app:createReleaseUpdatesResources
-log "bundle done in $((SECONDS - STEP_T)) s"
+if [[ $VARIANT == release ]]; then   # a development build loads its JavaScript from the dev server
+  step "gradle: JavaScript bundle"
+  gradle :app:createBundleReleaseJsAndAssets :app:createReleaseUpdatesResources
+  log "bundle done in $((SECONDS - STEP_T)) s"
+fi
 step "gradle $TASK ($ABIS, $JOBS workers, $NINJA_JOBS C++ jobs each)"
 gradle "$TASK"
 wrap_ninja   # CMake versions Gradle downloaded during this build get the wrapper next time
@@ -145,7 +149,7 @@ if [[ -n "${CCACHE_DIR:-}" ]]; then
 fi
 
 if [[ $FORMAT == aab ]]; then BUILT=android/app/build/outputs/bundle/release/app-release.aab
-else BUILT=android/app/build/outputs/apk/release/app-release.apk; fi
+else BUILT=android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk; fi
 [[ -f "$BUILT" ]] || die "no $BUILT after the build"
 mkdir -p "$(dirname "$OUT")"; cp "$BUILT" "$OUT"
 log "built $(basename "$OUT") ($(du -h "$OUT" | cut -f1)) in $((SECONDS - t0)) s"

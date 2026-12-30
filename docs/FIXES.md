@@ -307,3 +307,13 @@ source images. The code is in the vendored AssetKit, `AppIcon/BrandAssets.swift`
 - Server builds of the test app, with three-layer artwork and with none (icon made from the app icon), both contain the full icon
   and the plist keys; an iPhone app still builds with its icon.
 - **Not checked:** App Store Connect, the icon on an Apple TV, and Xcode's own output for three or more layers.
+
+## Android on the install page (2026-12-29)
+
+Each app has one card with an "Install on iPhone" and a "Download for Android" button; `build-apk-remote --link` publishes the APK. An
+app's folder is named by its bundle ID / package name and holds `app.json` (iPhone) and `android.json`, so one platform's build
+never removes the other's, and entries made before this still work.
+
+- Title, version, icon and the dev client's `exp+` scheme come from the APK through the Android SDK's `aapt2`. The Windows `aapt2.exe` took
+  over 10 s per run to read a 50 MB APK out of WSL (three runs), so it gets a small zip with only `AndroidManifest.xml` and
+  `resources.arsc`: 2 s in all. It then warns about every file left out, which is hidden unless it fails.
